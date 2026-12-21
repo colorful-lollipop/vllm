@@ -172,6 +172,34 @@ class SchedulerConfig:
     In real usage, this should be set in `EngineArgs.create_engine_config`.
     """
 
+    enable_whole_request_prefill_packing: bool = False
+    """If True, avoid splitting a waiting prefill request across steps merely
+    to fill leftover tail token budget after other requests have already been
+    scheduled in the current step. Requests that cannot fit whole in the
+    remaining budget either wait for the next step or are skipped via bounded
+    lookahead (`prefill_packing_lookahead_window`). Requests longer than
+    `max_num_batched_tokens` still admit alongside decode-only steps so they
+    are not starved."""
+
+    prefill_packing_lookahead_window: int = Field(default=0, ge=0)
+    """Maximum number of waiting requests to skip past in one step when
+    `enable_whole_request_prefill_packing` is True, searching for a smaller
+    waiting prefill that fits whole in the remaining token budget. 0 disables
+    lookahead and stops at the first non-fitting request."""
+
+    prefill_packing_max_skips: int = Field(default=2, ge=0)
+    """Maximum number of times a waiting request may be bypassed by prefill
+    packing lookahead before aging stops further bypasses and preserves FIFO
+    admission order."""
+
+    balanced_prefill_chunk_min_budget: int = Field(default=0, ge=0)
+    """When positive, if a single prefill request starts alone in a step and
+    exceeds the step token budget `B` (`num_new_tokens > B >= min_budget`),
+    split its remaining tokens evenly across `k = ceil(num_new_tokens / B)`
+    chunks (`ceil(num_new_tokens / k)`) so every chunk stays in `[B/2, B]`
+    instead of leaving a small ragged final tail chunk. 0 disables balanced
+    splitting (default)."""
+
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 
