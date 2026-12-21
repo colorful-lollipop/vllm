@@ -60,13 +60,14 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    allow_skip_if_all_idle: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(8, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,6 +75,7 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    tensor[7][dp_rank] = int(allow_skip_if_all_idle or num_tokens == 0)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -104,6 +106,7 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching_across_dp = tensor[4]
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
+    allow_skip_forward_across_dp = tensor[7]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None
@@ -118,7 +121,10 @@ def sync_cudagraph_and_dp_padding(
     if bool(torch.all(max_query_lens_across_dp != -1)):
         synced_max_query_len = int(max_query_lens_across_dp.max())
 
-    if torch.all(num_tokens_across_dp == 0).item():
+    if torch.all(num_tokens_across_dp == 0).item() or (
+        not should_skip_dp_coordination()
+        and bool(torch.all(allow_skip_forward_across_dp == 1))
+    ):
         synced_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
         )
@@ -243,6 +249,7 @@ def dispatch_cg_and_sync_dp(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    allow_skip_if_all_idle: bool = False,
     dp_sync_state: DPSyncState | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
@@ -279,6 +286,10 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts: Whether this rank allows skipping drafts, because
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
+        allow_skip_if_all_idle: Whether this rank is executing an idle DP dummy
+            batch that can be skipped when every live DP rank has no real work.
+            Agreed across ranks (all live ranks must vote idle or have zero
+            tokens); does not alter mixed-batch dispatch.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -366,4 +377,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        allow_skip_if_all_idle=allow_skip_if_all_idle,
     )
