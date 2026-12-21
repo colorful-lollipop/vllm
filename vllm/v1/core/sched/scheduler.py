@@ -102,6 +102,22 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+def _balanced_chunk_size(
+    num_tokens: int,
+    budget: int,
+    min_budget: int,
+) -> int:
+    """Split a prefill exceeding ``budget`` into equal chunks in ``[budget/2, budget]``.
+
+    Returns ``num_tokens`` unchanged when balanced splitting is disabled
+    (``min_budget <= 0``), ``budget < min_budget``, or ``num_tokens <= budget``.
+    """
+    if min_budget <= 0 or budget < min_budget or num_tokens <= budget:
+        return num_tokens
+    num_chunks = cdiv(num_tokens, budget)
+    return cdiv(num_tokens, num_chunks)
+
+
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 
@@ -436,6 +452,7 @@ class Scheduler(SchedulerInterface):
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        self._prefill_pack_skips: dict[str, int] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -918,9 +935,14 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
-            num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
-            )
+            run_token_budget = min(token_budget, input_budget - draft_slots)
+            if not scheduled_running_reqs:
+                num_new_tokens = _balanced_chunk_size(
+                    num_new_tokens,
+                    run_token_budget,
+                    self.scheduler_config.balanced_prefill_chunk_min_budget,
+                )
+            num_new_tokens = min(num_new_tokens, run_token_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1195,6 +1217,8 @@ class Scheduler(SchedulerInterface):
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
+            pack_lookahead_used = 0
+            step_has_prefill = prefill_scheduled
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
@@ -1551,6 +1575,53 @@ class Scheduler(SchedulerInterface):
                         # we can stop the scheduling here.
                         break
 
+                    # Whole-request prefill packing with bounded lookahead and aging:
+                    # avoid splitting a waiting prefill across steps solely to fill
+                    # leftover tail budget once another request is already scheduled.
+                    if (
+                        self.scheduler_config.enable_whole_request_prefill_packing
+                        and (scheduled_running_reqs or scheduled_new_reqs)
+                        and num_new_tokens > request_token_budget
+                        and (
+                            step_has_prefill
+                            or num_new_tokens <= self.max_num_scheduled_tokens
+                        )
+                        and not self.is_mm_encoder_only
+                    ):
+                        lookahead_window = (
+                            self.scheduler_config.prefill_packing_lookahead_window
+                        )
+                        max_skips = self.scheduler_config.prefill_packing_max_skips
+                        skips = self._prefill_pack_skips.get(request.request_id, 0)
+                        if (
+                            pack_lookahead_used < lookahead_window
+                            and skips < max_skips
+                            and len(request_queue) > 1
+                            and request_queue is not self.async_kv_waiting
+                        ):
+                            self._prefill_pack_skips[request.request_id] = skips + 1
+                            req_skip = request_queue.pop_request()
+                            if self._holds_kv_blocks(req_skip):
+                                step_skipped_kv_holding.appendleft(req_skip)
+                            else:
+                                step_skipped_waiting.appendleft(req_skip)
+                            pack_lookahead_used += 1
+                            continue
+                        break
+
+                    # Balanced equal-chunk split for >budget requests starting alone:
+                    # keep every chunk in [budget/2, budget] instead of leaving a
+                    # tiny ragged tail chunk on the final step.
+                    if (
+                        not (scheduled_running_reqs or scheduled_new_reqs)
+                        and not self.is_mm_encoder_only
+                    ):
+                        num_new_tokens = _balanced_chunk_size(
+                            num_new_tokens,
+                            request_token_budget,
+                            self.scheduler_config.balanced_prefill_chunk_min_budget,
+                        )
+
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
 
@@ -1778,7 +1849,10 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                self._prefill_pack_skips.pop(request.request_id, None)
                 self.running.append(request)
+                if num_new_tokens > 1 and not pad_spec_decode:
+                    step_has_prefill = True
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
@@ -2092,6 +2166,7 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._prefill_pack_skips.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
@@ -3646,6 +3721,7 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._prefill_pack_skips.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
