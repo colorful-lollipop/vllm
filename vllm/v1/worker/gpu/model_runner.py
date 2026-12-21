@@ -984,6 +984,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        allow_skip_if_all_idle: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1048,6 +1049,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras = (
                 self.lora_config.max_loras if self.lora_config is not None else 0
             )
+        self._dp_skipped_dummy_forward = False
         with self.maybe_dummy_run_with_lora(
             self.lora_config,
             num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
@@ -1065,8 +1067,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 context_len=context_len,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
+                allow_skip_if_all_idle=allow_skip_if_all_idle,
             )
         self.kv_connector.set_disabled(False)
+
+        if self._dp_skipped_dummy_forward:
+            self._dp_skipped_dummy_forward = False
+            # All live DP ranks were idle and agreed to skip the dummy forward.
+            # Pace host polling briefly while async KV transfers progress.
+            time.sleep(0.001)
+            return None, None
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
@@ -1969,6 +1979,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        allow_skip_if_all_idle: bool = False,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
@@ -2047,9 +2058,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            allow_skip_if_all_idle=dummy_run and allow_skip_if_all_idle,
         )
 
         if batch_desc.num_tokens == 0:
+            if dummy_run:
+                self._dp_skipped_dummy_forward = True
+                return None
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)

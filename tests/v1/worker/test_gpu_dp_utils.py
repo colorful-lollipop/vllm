@@ -64,3 +64,123 @@ def test_dispatch_dp1_returns_no_sync():
         allow_skip_drafts=True,
     )
     assert sync is None
+
+
+def test_all_idle_dummy_ranks_skip_forward():
+    def fake_all_reduce(tensor):
+        tensor[0][1] = 1
+        tensor[1][1] = CUDAGraphMode.NONE.value
+        tensor[2][1] = 1
+        tensor[3][1] = 1
+        tensor[4][1] = 0
+        tensor[5][1] = 1
+        tensor[6][1] = 1
+        tensor[7][1] = 1
+
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=1, num_reqs=1
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        synced_desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=None,
+            desired_batch_desc=desc,
+            num_tokens=1,
+            num_reqs=1,
+            uniform_token_count=1,
+            dp_size=2,
+            dp_rank=0,
+            max_query_len=1,
+            allow_skip_drafts=True,
+            allow_skip_if_all_idle=True,
+        )
+    assert sync is None
+    assert synced_desc.num_tokens == 0
+    assert synced_desc.num_reqs == 0
+    assert synced_desc.cg_mode == CUDAGraphMode.NONE
+
+
+def test_mixed_idle_and_busy_dp_ranks_do_not_skip():
+    def fake_all_reduce(tensor):
+        tensor[0][1] = 8
+        tensor[1][1] = CUDAGraphMode.NONE.value
+        tensor[2][1] = 0
+        tensor[3][1] = -1
+        tensor[4][1] = 0
+        tensor[5][1] = 2
+        tensor[6][1] = 0
+        tensor[7][1] = 0
+
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=1, num_reqs=1
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        synced_desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=None,
+            desired_batch_desc=desc,
+            num_tokens=1,
+            num_reqs=1,
+            uniform_token_count=1,
+            dp_size=2,
+            dp_rank=0,
+            max_query_len=1,
+            allow_skip_drafts=True,
+            allow_skip_if_all_idle=True,
+        )
+    assert sync is not None
+    assert synced_desc.num_tokens == 1
+    assert sync.num_reqs == 2
+    assert not sync.skip_drafts
+
+
+def test_skip_dp_coordination_prevents_all_idle_skip():
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=1, num_reqs=1
+    )
+    with mock.patch.object(dp_utils, "should_skip_dp_coordination", return_value=True):
+        synced_desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=None,
+            desired_batch_desc=desc,
+            num_tokens=1,
+            num_reqs=1,
+            uniform_token_count=1,
+            dp_size=2,
+            dp_rank=0,
+            max_query_len=1,
+            allow_skip_drafts=True,
+            allow_skip_if_all_idle=True,
+        )
+    assert sync is not None
+    assert synced_desc.num_tokens == 1
+
+
+def test_mixed_zero_token_real_and_idle_dummy_both_skip():
+    def fake_all_reduce(tensor):
+        # Rank 1 is an idle dummy RPC; rank 0 is a zero-token real step.
+        tensor[0][1] = 4
+        tensor[1][1] = CUDAGraphMode.NONE.value
+        tensor[2][1] = 4
+        tensor[3][1] = 4
+        tensor[4][1] = 0
+        tensor[5][1] = 1
+        tensor[6][1] = 1
+        tensor[7][1] = 1
+
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        synced_desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=None,
+            desired_batch_desc=desc,
+            num_tokens=0,
+            num_reqs=0,
+            uniform_token_count=None,
+            dp_size=2,
+            dp_rank=0,
+            allow_skip_if_all_idle=False,
+        )
+    assert sync is None
+    assert synced_desc.num_tokens == 0

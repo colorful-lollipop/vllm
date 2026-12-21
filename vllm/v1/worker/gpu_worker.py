@@ -1748,6 +1748,7 @@ class Worker(WorkerBase):
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
             allow_skip_drafts=True,
+            allow_skip_if_all_idle=True,
         )
 
     def probe_forward(self) -> str | None:
